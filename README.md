@@ -83,3 +83,7 @@ cargo run --release
 - システムの重要なディレクトリ（/bin, /sbin, /usr/lib, /etc など）はスキャンから除外されます
 - 権限のないディレクトリはスキップされます
 - 実行前に `cargo build` を実行して依存関係を解決してください
+
+## ライセンス
+
+`AGPL-3.0-or-later`（[LICENSE](LICENSE) を参照）。
