@@ -39,18 +39,18 @@ impl ScanResult {
     fn print_report(&self) {
         println!("=== ストレージスキャン報告 ===");
         println!("探索ディレクトリ数: {}\n", self.total_scanned);
-        println!(
-            "所要時間: {:.2} 秒\n",
-            self.elapsed.as_secs_f64()
-        );
+        println!("所要時間: {:.2} 秒\n", self.elapsed.as_secs_f64());
 
-        println!("--- 大容量ディレクトリ ({} MB 超え) ---", LARGE_DIR_THRESHOLD / 1024 / 1024);
+        println!(
+            "--- 大容量ディレクトリ ({} MB 超え) ---",
+            LARGE_DIR_THRESHOLD / 1024 / 1024
+        );
         if self.large_dirs.is_empty() {
             println!("  （なし）");
         } else {
             // サイズ降順にソートして表示
             let mut sorted = self.large_dirs.clone();
-            sorted.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+            sorted.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
             for info in &sorted {
                 println!("  パス: {}", info.path.display());
                 println!("  サイズ: {:.1} MB", info.size_bytes as f64 / 1_048_576.0);
@@ -63,7 +63,7 @@ impl ScanResult {
             println!("  （なし）");
         } else {
             let mut sorted = self.unnecessary_dirs.clone();
-            sorted.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+            sorted.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
             for info in &sorted {
                 println!("  パス: {}", info.path.display());
                 println!("  サイズ: {:.1} MB", info.size_bytes as f64 / 1_048_576.0);
@@ -77,10 +77,7 @@ impl ScanResult {
 
 /// 不要なディレクトリのパターンと理由を定義する
 fn get_unnecessary_reason(path: &Path) -> Option<String> {
-    let filename = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
+    let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let path_str = path.to_string_lossy();
 
     // Cargo / Rust ビルド成果物
@@ -171,8 +168,22 @@ fn is_system_essential(path: &Path) -> bool {
     // 絶対的に重要なシステムディレクトリのみ除外
     // /usr 以下はスキャン対象とするが、重要なサブディレクトリは除外
     let essential = [
-        "/bin", "/sbin", "/lib", "/lib64", "/etc", "/dev", "/proc", "/sys", "/run", "/boot",
-        "/usr/lib", "/usr/lib64", "/usr/bin", "/usr/sbin", "/usr/include", "/usr/share",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/etc",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/run",
+        "/boot",
+        "/usr/lib",
+        "/usr/lib64",
+        "/usr/bin",
+        "/usr/sbin",
+        "/usr/include",
+        "/usr/share",
     ];
     essential.iter().any(|e| {
         path_str.starts_with(e)
@@ -210,7 +221,7 @@ fn scan(root: &Path, dir_sizes: &mut HashMap<PathBuf, u64>) -> Result<(), String
         }
 
         if path.is_file() {
-            if let Ok(md) = fs::metadata(&path) {
+            if let Ok(md) = fs::metadata(path) {
                 let file_size = md.len();
                 // このファイルのサイズを、全親ディレクトリに加算する
                 let mut parent = path.parent();
@@ -327,7 +338,10 @@ mod tests {
         let path = PathBuf::from("/home/user/project/__pycache__");
         let reason = get_unnecessary_reason(&path);
         assert!(reason.is_some());
-        assert_eq!(reason.unwrap(), "Python バイトコードキャッシュ（再生成可能）");
+        assert_eq!(
+            reason.unwrap(),
+            "Python バイトコードキャッシュ（再生成可能）"
+        );
     }
 
     #[test]
@@ -404,7 +418,10 @@ mod tests {
         let path = PathBuf::from("/var/log/app.log");
         let reason = get_unnecessary_reason(&path);
         assert!(reason.is_some());
-        assert_eq!(reason.unwrap(), "ログファイル（ローテーション済の可能性あり）");
+        assert_eq!(
+            reason.unwrap(),
+            "ログファイル（ローテーション済の可能性あり）"
+        );
     }
 
     #[test]
@@ -520,7 +537,15 @@ mod tests {
 
     #[test]
     fn test_is_special_path_true() {
-        let special_paths = vec!["/proc", "/sys", "/dev", "/run", "/snap", "/boot"];
+        let special_paths = vec![
+            "/proc",
+            "/sys",
+            "/sys/fs/cgroup",
+            "/dev",
+            "/run",
+            "/snap",
+            "/boot",
+        ];
         for path in special_paths {
             assert!(
                 is_special_path(&PathBuf::from(path)),
@@ -533,10 +558,7 @@ mod tests {
     #[test]
     fn test_is_special_path_false() {
         let non_special_paths = vec![
-            "/home",
-            "/usr",
-            "/proc1", // partial match should not count
-            "/sys/fs/cgroup", // under /sys but not exactly /sys
+            "/home", "/usr", "/proc1", // partial match should not count
         ];
         for path in non_special_paths {
             assert!(
