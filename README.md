@@ -12,7 +12,7 @@
 
 ```bash
 # 直接実行（Cargo が依存関係を解決します）
-cargo run --release
+cargo run --release --locked
 ```
 
 ## 対象ディレクトリ
