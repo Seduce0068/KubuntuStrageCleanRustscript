@@ -101,7 +101,11 @@ fn get_unnecessary_reason(path: &Path) -> Option<String> {
     }
 
     // Go ビルドキャッシュ
-    if filename == "go-build" && path_str.contains(".cache") {
+    if filename == "go-build"
+        && std::path::Path::new(&*path_str)
+            .components()
+            .any(|c| c.as_os_str() == ".cache")
+    {
         return Some("Go ビルドキャッシュ（再生成可能）".to_string());
     }
 
@@ -231,6 +235,9 @@ fn scan(root: &Path, dir_sizes: &mut HashMap<PathBuf, u64>) -> Result<(), String
                 while let Some(p) = parent {
                     let slot = dir_sizes.entry(p.to_path_buf()).or_insert(0);
                     *slot = slot.checked_add(file_size).unwrap_or(u64::MAX);
+                    if p == root {
+                        break;
+                    }
                     parent = p.parent();
                 }
             }
