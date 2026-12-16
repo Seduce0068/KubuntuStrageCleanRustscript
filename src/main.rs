@@ -236,6 +236,10 @@ fn escape_path(s: &str) -> String {
     out
 }
 
+fn scs_root_allowed(raw: Option<&std::ffi::OsStr>) -> bool {
+    raw == Some(std::ffi::OsStr::new("1"))
+}
+
 fn main() {
     // Root runs widen the scan to every user's home; refuse unless opted in.
     let euid_zero = std::fs::read_to_string("/proc/self/status")
@@ -247,7 +251,7 @@ fn main() {
                 .unwrap_or(false)
         })
         .unwrap_or(false);
-    if euid_zero && std::env::var_os("SCS_ALLOW_ROOT").is_none() {
+    if euid_zero && !scs_root_allowed(std::env::var_os("SCS_ALLOW_ROOT").as_deref()) {
         eprintln!("error: refusing to run as root without SCS_ALLOW_ROOT=1 (scan scope would widen to all users)");
         std::process::exit(1);
     }
@@ -343,6 +347,17 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
+
+    #[test]
+    fn test_scs_root_allowed_requires_exact_1() {
+        use std::ffi::OsStr;
+        assert!(!scs_root_allowed(None));
+        assert!(!scs_root_allowed(Some(OsStr::new(""))));
+        assert!(!scs_root_allowed(Some(OsStr::new("0"))));
+        assert!(!scs_root_allowed(Some(OsStr::new("true"))));
+        assert!(!scs_root_allowed(Some(OsStr::new(" 1"))));
+        assert!(scs_root_allowed(Some(OsStr::new("1"))));
+    }
 
     #[test]
     fn test_get_unnecessary_reason_target() {
