@@ -5,7 +5,6 @@
 //! 理由付きで一覧化する。
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use walkdir::WalkDir;
@@ -202,12 +201,22 @@ fn is_special_path(path: &Path) -> bool {
 }
 
 /// WalkDir を使って全ファイルを走査し、各ディレクトリのサイズを集計する
-fn scan(root: &Path, dir_sizes: &mut HashMap<PathBuf, u64>) -> Result<(), String> {
+fn scan(root: &Path, dir_sizes: &mut HashMap<PathBuf, u64>) -> Result<u64, String> {
     if is_special_path(root) || is_system_essential(root) {
-        return Ok(());
+        return Ok(0);
     }
 
-    for entry in WalkDir::new(root).follow_links(false) {
+    let mut scanned_bytes: u64 = 0;
+
+    let walker = WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            let path = entry.path();
+            !is_special_path(path) && !is_system_essential(path)
+        });
+
+    for entry in walker {
         let entry = match entry {
             Ok(e) => e,
             Err(err) => {
@@ -215,16 +224,13 @@ fn scan(root: &Path, dir_sizes: &mut HashMap<PathBuf, u64>) -> Result<(), String
                 continue;
             }
         };
-        let path = entry.path();
-        if is_special_path(path) || is_system_essential(path) {
-            continue;
-        }
 
-        if path.is_file() {
-            if let Ok(md) = fs::metadata(path) {
+        if entry.file_type().is_file() {
+            if let Ok(md) = entry.metadata() {
                 let file_size = md.len();
+                scanned_bytes = scanned_bytes.saturating_add(file_size);
                 // このファイルのサイズを、全親ディレクトリに加算する
-                let mut parent = path.parent();
+                let mut parent = entry.path().parent();
                 while let Some(p) = parent {
                     *dir_sizes.entry(p.to_path_buf()).or_insert(0) += file_size;
                     parent = p.parent();
@@ -233,7 +239,7 @@ fn scan(root: &Path, dir_sizes: &mut HashMap<PathBuf, u64>) -> Result<(), String
         }
     }
 
-    Ok(())
+    Ok(scanned_bytes)
 }
 
 /// スキャンのメインエントリポイント
@@ -254,6 +260,7 @@ fn main() {
     // 全ディレクトリのサイズを蓄積するハッシュマップ
     let mut dir_sizes: HashMap<PathBuf, u64> = HashMap::new();
     let mut total_scanned: usize = 0;
+    let mut total_bytes: u64 = 0;
 
     // フェーズ 1: 全ファイルを走査してサイズを集計
     println!("=== ストレージスキャン開始 ===");
@@ -262,8 +269,9 @@ fn main() {
             continue;
         }
         println!("スキャン中: {}", root.display());
-        if let Err(e) = scan(root, &mut dir_sizes) {
-            eprintln!("エラー: {}", e);
+        match scan(root, &mut dir_sizes) {
+            Ok(bytes) => total_bytes = total_bytes.saturating_add(bytes),
+            Err(e) => eprintln!("エラー: {}", e),
         }
     }
 
@@ -276,10 +284,15 @@ fn main() {
 
         // 大容量ディレクトリとしてフラグ
         if *size > LARGE_DIR_THRESHOLD {
+            let ratio = if total_bytes > 0 {
+                (*size as f64) / (total_bytes as f64) * 100.0
+            } else {
+                0.0
+            };
             let reason = format!(
-                "サイズが {} MB を超えています（総ストレージに占める割合: {:.1}%）",
+                "サイズが {} MB を超えています（スキャン総容量に占める割合: {:.1}%）",
                 size / 1024 / 1024,
-                (*size as f64) / (1024.0 * 1024.0 * 1024.0) * 100.0
+                ratio
             );
             large_dirs.push(DirInfo {
                 path: path.clone(),
@@ -315,6 +328,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::path::PathBuf;
 
     #[test]
@@ -597,5 +611,32 @@ mod tests {
             let _ = std::io::Write::write_fmt(&mut output, format_args!("{:?}", result));
         }
         assert!(!output.is_empty());
+    }
+
+    #[test]
+    fn test_scan_ignores_file_symlinks_and_counts_regular_files() {
+        let base =
+            std::env::temp_dir().join(format!("storage-scanner-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let sub = base.join("sub");
+        fs::create_dir_all(&sub).expect("create temp dirs");
+
+        let real_file = sub.join("data.bin");
+        fs::write(&real_file, vec![0u8; 4096]).expect("write real file");
+
+        #[cfg(unix)]
+        {
+            let link_file = base.join("data-link.bin");
+            std::os::unix::fs::symlink(&real_file, &link_file).expect("create symlink");
+        }
+
+        let mut dir_sizes: HashMap<PathBuf, u64> = HashMap::new();
+        let scanned = scan(&base, &mut dir_sizes).expect("scan should succeed");
+
+        assert_eq!(scanned, 4096);
+        assert_eq!(dir_sizes.get(&sub).copied(), Some(4096));
+        assert_eq!(dir_sizes.get(&base).copied(), Some(4096));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
