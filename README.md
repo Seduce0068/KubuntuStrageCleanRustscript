@@ -50,11 +50,6 @@ cargo run --release --locked
 - `.Trash/` / `Trash/` / `.Trash-1000/` - ゴミ箱（空にできる）
 - `snap/snapshots/` - Snap 旧バージョンスナップショット
 
-## スキャン対象外
-
-以下のパス配下はスキャンしません（実装の `is_special_path` / `is_system_essential` を参照）:
-`/proc`、`/sys`、`/dev`、`/run`、`/snap`、`/boot`、およびシステム必須パス（`/bin`、`/sbin`、`/usr/lib`、`/usr/lib64`、`/usr/bin`、`/usr/sbin`、`/usr/include`、`/usr/share` 等）。
-
 ## 出力例
 
 ```
@@ -101,3 +96,12 @@ CI は共通ワークフロー（rust-gates / secret-gates）へ委譲してい�
 ## ライセンス
 
 `AGPL-3.0-or-later`（[LICENSE](LICENSE) を参照）。
+
+## スキャン対象外
+
+次のパスは走査しません。
+
+- 仮想ファイルシステム・特別ディレクトリ: `/proc` / `/sys` / `/dev` / `/run` / `/snap` / `/boot`
+- システム重要ディレクトリ: `/bin` / `/sbin` / `/lib` / `/lib64` / `/etc` / `/usr/lib` / `/usr/lib64` / `/usr/bin` / `/usr/sbin` / `/usr/include` / `/usr/share`
+
+除外ディレクトリ配下への下降自体を停止します。権限不足でスキップしたエントリがある場合は警告を表示します（結果は不完全になります）。通常ユーザーでの実行を前提とし、root での実行は対象範囲が広がるため注意してください。
