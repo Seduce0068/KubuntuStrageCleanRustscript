@@ -227,8 +227,9 @@ fn scan(root: &Path, dir_sizes: &mut HashMap<PathBuf, u64>) -> Result<u64, Strin
 fn escape_path(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        if (c as u32) < 0x20 || c as u32 == 0x7f {
-            out.push_str(&format!("\\x{:02x}", c as u32));
+        let code = c as u32;
+        if code < 0x20 || code == 0x7f || (0x80..=0x9f).contains(&code) {
+            out.push_str(&format!("\\x{:02x}", code));
         } else {
             out.push(c);
         }
@@ -240,19 +241,34 @@ fn scs_root_allowed(raw: Option<&std::ffi::OsStr>) -> bool {
     raw == Some(std::ffi::OsStr::new("1"))
 }
 
+/// Fail-closed effective-UID check: returns true (treat as privileged) if
+/// `/proc/self/status` cannot be read or does not contain a valid `Uid:` euid.
+fn is_euid_zero_or_unknown(proc_status: Option<&str>) -> bool {
+    let Some(status) = proc_status else {
+        return true;
+    };
+    status
+        .lines()
+        .find(|l| l.starts_with("Uid:"))
+        .and_then(|l| l.split_whitespace().nth(2))
+        .and_then(|v| v.parse::<u32>().ok())
+        .map(|euid| euid == 0)
+        .unwrap_or(true)
+}
+
+/// Returns true only for real directories (never symlinks to directories).
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|md| !md.file_type().is_symlink() && md.file_type().is_dir())
+        .unwrap_or(false)
+}
+
 fn main() {
     // Root runs widen the scan to every user's home; refuse unless opted in.
-    let euid_zero = std::fs::read_to_string("/proc/self/status")
-        .map(|s| {
-            s.lines()
-                .find(|l| l.starts_with("Uid:"))
-                .and_then(|l| l.split_whitespace().nth(2))
-                .map(|v| v == "0")
-                .unwrap_or(false)
-        })
-        .unwrap_or(false);
+    let proc_status = std::fs::read_to_string("/proc/self/status").ok();
+    let euid_zero = is_euid_zero_or_unknown(proc_status.as_deref());
     if euid_zero && !scs_root_allowed(std::env::var_os("SCS_ALLOW_ROOT").as_deref()) {
-        eprintln!("error: refusing to run as root without SCS_ALLOW_ROOT=1 (scan scope would widen to all users)");
+        eprintln!("error: refusing to run as root (or undetermined euid) without SCS_ALLOW_ROOT=1 (scan scope would widen to all users)");
         std::process::exit(1);
     }
     let start = SystemTime::now();
@@ -271,26 +287,24 @@ fn main() {
     // 全ディレクトリのサイズを蓄積するハッシュマップ
     let mut dir_sizes: HashMap<PathBuf, u64> = HashMap::new();
     let mut total_scanned: usize = 0;
-    let mut total_bytes: u64 = 0;
 
     // フェーズ 1: 全ファイルを走査してサイズを集計
     println!("=== ストレージスキャン開始 ===");
     println!("注意: 表示は名前ベースの目安です。自動削除せず、内容を確認してください。");
     for root in &roots {
-        if !root.exists() || !root.is_dir() {
+        if !is_real_dir(root) {
             continue;
         }
         println!("スキャン中: {}", root.display());
-        match scan(root, &mut dir_sizes) {
-            Ok(bytes) => total_bytes = total_bytes.saturating_add(bytes),
-            Err(e) => eprintln!("エラー: {}", e),
+        if let Err(e) = scan(root, &mut dir_sizes) {
+            eprintln!("エラー: {}", e);
         }
     }
 
     let total_bytes: u64 = roots
         .iter()
         .map(|r| dir_sizes.get(r).copied().unwrap_or(0))
-        .sum();
+        .fold(0u64, u64::saturating_add);
 
     // フェーズ 2: ディレクトリサイズから不要なものを判定
     let mut large_dirs: Vec<DirInfo> = Vec::new();
@@ -619,6 +633,45 @@ mod tests {
         assert_eq!(scanned, 4096);
         assert_eq!(dir_sizes.get(&sub).copied(), Some(4096));
         assert_eq!(dir_sizes.get(&base).copied(), Some(4096));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_is_euid_zero_or_unknown_fails_closed() {
+        assert!(is_euid_zero_or_unknown(None));
+        assert!(is_euid_zero_or_unknown(Some("Name:	test\n")));
+        assert!(is_euid_zero_or_unknown(Some("Uid:\t1000\t0\t1000\t1000\n")));
+        assert!(is_euid_zero_or_unknown(Some(
+            "Uid:\t1000\tinvalid\t1000\t1000\n"
+        )));
+        assert!(!is_euid_zero_or_unknown(Some(
+            "Uid:\t0\t1000\t1000\t1000\n"
+        )));
+    }
+
+    #[test]
+    fn test_escape_path_escapes_c0_del_and_c1_controls() {
+        assert_eq!(escape_path("/tmp/a\x1b[31mb"), "/tmp/a\\x1b[31mb");
+        assert_eq!(escape_path("/tmp/a\u{009b}31mb"), "/tmp/a\\x9b31mb");
+        assert_eq!(escape_path("/tmp/a\x7fb"), "/tmp/a\\x7fb");
+    }
+
+    #[test]
+    fn test_is_real_dir_rejects_symlink_to_dir() {
+        let base =
+            std::env::temp_dir().join(format!("storage-scanner-realdir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let real = base.join("real");
+        fs::create_dir_all(&real).expect("create real dir");
+        assert!(is_real_dir(&real));
+
+        #[cfg(unix)]
+        {
+            let link = base.join("link");
+            std::os::unix::fs::symlink(&real, &link).expect("create dir symlink");
+            assert!(!is_real_dir(&link));
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

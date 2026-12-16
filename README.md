@@ -40,15 +40,9 @@ cargo run --release --locked
 - `build/` - ビルド成果物ディレクトリ（再ビルド可能）
 - `.cache/` - ユーザーキャッシュディレクトリ
 - `venv/` / `.venv/` / `virtualenv/` - Python 仮想環境（不要な場合再作成可能）
-- `test/` / `tests/` / `spec/` / `specs/` - テスト/スペック用ディレクトリ（開発用の場合不要）
-- `old/` / `Old/` / `backup/` / `Backup/` / `旧/` / `backups/` - 古いバックアップ/旧バージョンデータ
 - `__pycache__/` - Python バイトコードキャッシュ（再生成可能）
 - `go-build/` (`.cache/` 以下) - Go ビルドキャッシュ（再生成可能）
-- `.local/` - ローカルアプリデータ（キャッシュ含む）
-- `*.log` - 名前が `.log` で終わるディレクトリ（個別ログファイル自体は一覧に現れません）
-- `tmp/` / `temp/` - 一時ファイル/ディレクトリ
 - `.Trash/` / `Trash/` / `.Trash-1000/` - ゴミ箱（空にできる）
-- `snap/snapshots/` - Snap 旧バージョンスナップショット
 
 ## 出力例
 
