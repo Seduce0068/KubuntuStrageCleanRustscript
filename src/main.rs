@@ -50,7 +50,7 @@ impl ScanResult {
             let mut sorted = self.large_dirs.clone();
             sorted.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
             for info in &sorted {
-                println!("  パス: {}", info.path.display());
+                println!("  パス: {}", escape_path(&info.path.display().to_string()));
                 println!("  サイズ: {:.1} MB", info.size_bytes as f64 / 1_048_576.0);
                 println!("  理由: {}\n", info.reason);
             }
@@ -63,7 +63,7 @@ impl ScanResult {
             let mut sorted = self.unnecessary_dirs.clone();
             sorted.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
             for info in &sorted {
-                println!("  パス: {}", info.path.display());
+                println!("  パス: {}", escape_path(&info.path.display().to_string()));
                 println!("  サイズ: {:.1} MB", info.size_bytes as f64 / 1_048_576.0);
                 println!("  理由: {}\n", info.reason);
             }
@@ -99,7 +99,11 @@ fn get_unnecessary_reason(path: &Path) -> Option<String> {
     }
 
     // Go ビルドキャッシュ
-    if filename == "go-build" && path_str.contains(".cache") {
+    if filename == "go-build"
+        && std::path::Path::new(&*path_str)
+            .components()
+            .any(|c| c.as_os_str() == ".cache")
+    {
         return Some("Go ビルドキャッシュ（再生成可能）".to_string());
     }
 
@@ -199,7 +203,11 @@ fn scan(root: &Path, dir_sizes: &mut HashMap<PathBuf, u64>) -> Result<u64, Strin
                 // このファイルのサイズを、全親ディレクトリに加算する
                 let mut parent = entry.path().parent();
                 while let Some(p) = parent {
-                    *dir_sizes.entry(p.to_path_buf()).or_insert(0) += file_size;
+                    let slot = dir_sizes.entry(p.to_path_buf()).or_insert(0);
+                    *slot = slot.saturating_add(file_size);
+                    if p == root {
+                        break;
+                    }
                     parent = p.parent();
                 }
             }
@@ -216,7 +224,33 @@ fn scan(root: &Path, dir_sizes: &mut HashMap<PathBuf, u64>) -> Result<u64, Strin
 }
 
 /// スキャンのメインエントリポイント
+fn escape_path(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if (c as u32) < 0x20 || c as u32 == 0x7f {
+            out.push_str(&format!("\\x{:02x}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn main() {
+    // Root runs widen the scan to every user's home; refuse unless opted in.
+    let euid_zero = std::fs::read_to_string("/proc/self/status")
+        .map(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(2))
+                .map(|v| v == "0")
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    if euid_zero && std::env::var_os("SCS_ALLOW_ROOT").is_none() {
+        eprintln!("error: refusing to run as root without SCS_ALLOW_ROOT=1 (scan scope would widen to all users)");
+        std::process::exit(1);
+    }
     let start = SystemTime::now();
 
     // スキャン対象のルートディレクトリ
@@ -237,6 +271,7 @@ fn main() {
 
     // フェーズ 1: 全ファイルを走査してサイズを集計
     println!("=== ストレージスキャン開始 ===");
+    println!("注意: 表示は名前ベースの目安です。自動削除せず、内容を確認してください。");
     for root in &roots {
         if !root.exists() || !root.is_dir() {
             continue;
@@ -258,7 +293,7 @@ fn main() {
     let mut unnecessary_dirs: Vec<DirInfo> = Vec::new();
 
     for (path, size) in &dir_sizes {
-        total_scanned += 1;
+        total_scanned = total_scanned.saturating_add(1);
 
         // 大容量ディレクトリとしてフラグ
         if *size > LARGE_DIR_THRESHOLD {

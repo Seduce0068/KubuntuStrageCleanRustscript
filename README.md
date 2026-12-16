@@ -4,7 +4,7 @@
 
 ## 機能
 
-- **巨大ディレクトリの検出**: 100 MB を超えるサイズのディレクトリを特定
+- **巨大ディレクトリの検出**: 100 MB を超える（100 MiB 超）サイズのディレクトリを特定
 - **不要ディレクトリの特定**: キャッシュ、ログ、テストファイル、仮想環境など削除候補となるディレクトリを特定
 - **詳細レポート**: 各ディレクトリのサイズと理由を表示
 
@@ -12,7 +12,7 @@
 
 ```bash
 # 直接実行（Cargo が依存関係を解決します）
-cargo run --release
+cargo run --release --locked
 ```
 
 ## 対象ディレクトリ
@@ -45,9 +45,10 @@ cargo run --release
 - `__pycache__/` - Python バイトコードキャッシュ（再生成可能）
 - `go-build/` (`.cache/` 以下) - Go ビルドキャッシュ（再生成可能）
 - `.local/` - ローカルアプリデータ（キャッシュ含む）
+- `*.log` - 名前が `.log` で終わるディレクトリ（個別ログファイル自体は一覧に現れません）
 - `tmp/` / `temp/` - 一時ファイル/ディレクトリ
 - `.Trash/` / `Trash/` / `.Trash-1000/` - ゴミ箱（空にできる）
-- 仮想ファイルシステム (/proc, /sys, /dev) - スキャン対象外
+- `snap/snapshots/` - Snap 旧バージョンスナップショット
 
 ## 出力例
 
@@ -60,7 +61,7 @@ cargo run --release
 --- 大容量ディレクトリ (100 MB 超え) ---
   パス: /home/user/project/build
     サイズ: 245.6 MB
-    理由: サイズが245.6 MB を超えています
+    理由: サイズが245 MB を超えています（総ストレージに占める割合: 24.6%）
 
 --- 不要なディレクトリ（削除候補） ---
   パス: /home/user/.cache
@@ -80,7 +81,17 @@ cargo run --release
 
 - システムの重要なディレクトリ（/bin, /sbin, /usr/lib, /etc など）はスキャンから除外されます
 - 権限のないディレクトリはスキップされます
-- `cargo run --release` でビルドと実行を一括で行います（依存解決も自動です）
+- 事前ビルドは不要です（`cargo run --release --locked` がビルドして実行します）
+
+## テストと CI
+
+```bash
+cargo test
+cargo fmt --all --check
+cargo clippy --all-targets --locked -- -D warnings
+```
+
+CI は共通ワークフロー（rust-gates / secret-gates）へ委譲しています（`.github/workflows/ci.yml`）。
 
 ## ライセンス
 
