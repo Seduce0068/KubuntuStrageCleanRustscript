@@ -1,4 +1,3 @@
-#!/usr/bin/env rustc
 //! システムストレージスキャンツール
 //!
 //! システム全体のストレージをスキャンし、巨大で不要なディレクトリを
@@ -109,50 +108,14 @@ fn get_unnecessary_reason(path: &Path) -> Option<String> {
         return Some("ユーザーキャッシュディレクトリ".to_string());
     }
 
-    // ローカルアプリケーションデータ
-    if filename == ".local" {
-        return Some("ローカルアプリデータ（キャッシュ含む）".to_string());
-    }
-
-    // テスト・スペックディレクトリ
-    if filename == "test" || filename == "tests" || filename == "spec" || filename == "specs" {
-        return Some("テスト/スペック用ディレクトリ（開発用の場合不要）".to_string());
-    }
-
-    // 古いバックアップ・旧バージョン
-    if filename == "old"
-        || filename == "Old"
-        || filename == "backup"
-        || filename == "Backup"
-        || filename == "旧"
-        || filename == "backups"
-    {
-        return Some("古いバックアップ/旧バージョンデータ".to_string());
-    }
-
     // ビルドディレクトリ
     if filename == "build" {
         return Some("ビルド成果物ディレクトリ（再ビルド可能）".to_string());
     }
 
-    // ログファイル/ディレクトリ（一般的なログ）
-    if filename.ends_with(".log") {
-        return Some("ログファイル（ローテーション済の可能性あり）".to_string());
-    }
-
-    // 一時ファイル/ディレクトリ
-    if filename == "tmp" || filename == "temp" || filename == "Tmp" || filename == "Temp" {
-        return Some("一時ファイル/ディレクトリ".to_string());
-    }
-
     // ジャンク/ゴミ
     if filename == ".Trash" || filename == "Trash" || filename == ".Trash-1000" {
         return Some("ゴミ箱（空にできる）".to_string());
-    }
-
-    // Snap 古いスナップショット
-    if filename == "snap" || filename == "snapshots" {
-        return Some("Snap 旧バージョンスナップショット".to_string());
     }
 
     // ソースコードリポジトリの .git（巨大な場合）
@@ -206,6 +169,7 @@ fn scan(root: &Path, dir_sizes: &mut HashMap<PathBuf, u64>) -> Result<u64, Strin
         return Ok(0);
     }
 
+    let mut skipped = 0usize;
     let mut scanned_bytes: u64 = 0;
 
     let walker = WalkDir::new(root)
@@ -215,15 +179,18 @@ fn scan(root: &Path, dir_sizes: &mut HashMap<PathBuf, u64>) -> Result<u64, Strin
             let path = entry.path();
             !is_special_path(path) && !is_system_essential(path)
         });
-
     for entry in walker {
         let entry = match entry {
             Ok(e) => e,
             Err(err) => {
                 eprintln!("警告: スキップしました: {}", err);
+                skipped += 1;
                 continue;
             }
         };
+        if entry.file_type().is_symlink() {
+            continue;
+        }
 
         if entry.file_type().is_file() {
             if let Ok(md) = entry.metadata() {
@@ -239,6 +206,12 @@ fn scan(root: &Path, dir_sizes: &mut HashMap<PathBuf, u64>) -> Result<u64, Strin
         }
     }
 
+    if skipped > 0 {
+        eprintln!(
+            "警告: {} 件のエントリをスキップしました（権限不足等）。結果は不完全な可能性があります。",
+            skipped
+        );
+    }
     Ok(scanned_bytes)
 }
 
@@ -274,6 +247,11 @@ fn main() {
             Err(e) => eprintln!("エラー: {}", e),
         }
     }
+
+    let total_bytes: u64 = roots
+        .iter()
+        .map(|r| dir_sizes.get(r).copied().unwrap_or(0))
+        .sum();
 
     // フェーズ 2: ディレクトリサイズから不要なものを判定
     let mut large_dirs: Vec<DirInfo> = Vec::new();
@@ -376,12 +354,8 @@ mod tests {
 
     #[test]
     fn test_get_unnecessary_reason_dot_local() {
-        let path = PathBuf::from("/home/user/.local");
-        let reason = get_unnecessary_reason(&path);
-        assert!(reason.is_some());
-        assert_eq!(reason.unwrap(), "ローカルアプリデータ（キャッシュ含む）");
+        assert!(get_unnecessary_reason(Path::new("/home/user/.local")).is_none());
     }
-
     #[test]
     fn test_get_unnecessary_reason_build() {
         let path = PathBuf::from("/home/user/project/build");
@@ -392,69 +366,29 @@ mod tests {
 
     #[test]
     fn test_get_unnecessary_reason_test_dirs() {
-        let cases = vec![
-            "/home/user/project/test",
-            "/home/user/project/tests",
-            "/home/user/project/spec",
-            "/home/user/project/specs",
-        ];
-        for case in cases {
-            let path = PathBuf::from(case);
-            let reason = get_unnecessary_reason(&path);
-            assert!(reason.is_some(), "Failed for {}", case);
-            assert_eq!(
-                reason.unwrap(),
-                "テスト/スペック用ディレクトリ（開発用の場合不要）"
-            );
+        for name in ["test", "tests", "spec", "specs"] {
+            let path = Path::new("/home/user/project").join(name);
+            assert!(get_unnecessary_reason(&path).is_none(), "{name}");
         }
     }
-
     #[test]
     fn test_get_unnecessary_reason_old_backup() {
-        let cases = vec![
-            "/home/user/old",
-            "/home/user/Old",
-            "/home/user/backup",
-            "/home/user/Backup",
-            "/home/user/旧",
-            "/home/user/backups",
-        ];
-        for case in cases {
-            let path = PathBuf::from(case);
-            let reason = get_unnecessary_reason(&path);
-            assert!(reason.is_some(), "Failed for {}", case);
-            assert_eq!(reason.unwrap(), "古いバックアップ/旧バージョンデータ");
+        for name in ["old", "Old", "backup", "Backup", "backups"] {
+            let path = Path::new("/home/user").join(name);
+            assert!(get_unnecessary_reason(&path).is_none(), "{name}");
         }
     }
-
     #[test]
     fn test_get_unnecessary_reason_log_file() {
-        let path = PathBuf::from("/var/log/app.log");
-        let reason = get_unnecessary_reason(&path);
-        assert!(reason.is_some());
-        assert_eq!(
-            reason.unwrap(),
-            "ログファイル（ローテーション済の可能性あり）"
-        );
+        assert!(get_unnecessary_reason(Path::new("/home/user/app.log")).is_none());
     }
-
     #[test]
     fn test_get_unnecessary_reason_temp() {
-        let cases = vec![
-            "/tmp",
-            "/home/user/tmp",
-            "/home/user/temp",
-            "/home/user/Tmp",
-            "/home/user/Temp",
-        ];
-        for case in cases {
-            let path = PathBuf::from(case);
-            let reason = get_unnecessary_reason(&path);
-            assert!(reason.is_some(), "Failed for {}", case);
-            assert_eq!(reason.unwrap(), "一時ファイル/ディレクトリ");
+        for name in ["tmp", "temp", "Tmp", "Temp"] {
+            let path = Path::new("/home/user").join(name);
+            assert!(get_unnecessary_reason(&path).is_none(), "{name}");
         }
     }
-
     #[test]
     fn test_get_unnecessary_reason_trash() {
         let cases = vec![
@@ -480,12 +414,11 @@ mod tests {
 
     #[test]
     fn test_get_unnecessary_reason_snap() {
-        let path = PathBuf::from("/home/user/snap/snapshots");
-        let reason = get_unnecessary_reason(&path);
-        assert!(reason.is_some());
-        assert_eq!(reason.unwrap(), "Snap 旧バージョンスナップショット");
+        for name in ["snap", "snapshots"] {
+            let path = Path::new("/home/user").join(name);
+            assert!(get_unnecessary_reason(&path).is_none(), "{name}");
+        }
     }
-
     #[test]
     fn test_get_unnecessary_reason_none() {
         let path = PathBuf::from("/home/user/documents");
