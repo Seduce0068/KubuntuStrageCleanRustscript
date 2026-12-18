@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
 /// 大容量ディレクトリの閾値（100 MB）
@@ -32,6 +32,15 @@ struct DirInfo {
     reason: String,
 }
 
+/// サイズ降順・同サイズ時はパス昇順で決定的にソートする
+fn sort_dir_infos(dirs: &mut [DirInfo]) {
+    dirs.sort_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+}
+
 impl ScanResult {
     /// レポートを stdout に出力する
     fn print_report(&self) {
@@ -46,9 +55,9 @@ impl ScanResult {
         if self.large_dirs.is_empty() {
             println!("  （なし）");
         } else {
-            // サイズ降順にソートして表示
+            // サイズ降順（同サイズ時はパス昇順）で決定的にソートして表示
             let mut sorted = self.large_dirs.clone();
-            sorted.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
+            sort_dir_infos(&mut sorted);
             for info in &sorted {
                 println!("  パス: {}", escape_path(&info.path.display().to_string()));
                 println!("  サイズ: {:.1} MB", info.size_bytes as f64 / 1_048_576.0);
@@ -61,7 +70,7 @@ impl ScanResult {
             println!("  （なし）");
         } else {
             let mut sorted = self.unnecessary_dirs.clone();
-            sorted.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
+            sort_dir_infos(&mut sorted);
             for info in &sorted {
                 println!("  パス: {}", escape_path(&info.path.display().to_string()));
                 println!("  サイズ: {:.1} MB", info.size_bytes as f64 / 1_048_576.0);
@@ -76,7 +85,6 @@ impl ScanResult {
 /// 不要なディレクトリのパターンと理由を定義する
 fn get_unnecessary_reason(path: &Path) -> Option<String> {
     let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let path_str = path.to_string_lossy();
 
     // Cargo / Rust ビルド成果物
     if filename == "target" {
@@ -99,11 +107,7 @@ fn get_unnecessary_reason(path: &Path) -> Option<String> {
     }
 
     // Go ビルドキャッシュ
-    if filename == "go-build"
-        && std::path::Path::new(&*path_str)
-            .components()
-            .any(|c| c.as_os_str() == ".cache")
-    {
+    if filename == "go-build" && path.components().any(|c| c.as_os_str() == ".cache") {
         return Some("Go ビルドキャッシュ（再生成可能）".to_string());
     }
 
@@ -117,8 +121,11 @@ fn get_unnecessary_reason(path: &Path) -> Option<String> {
         return Some("ビルド成果物ディレクトリ（再ビルド可能）".to_string());
     }
 
-    // ジャンク/ゴミ
-    if filename == ".Trash" || filename == "Trash" || filename == ".Trash-1000" {
+    // ジャンク/ゴミ（FreeDesktop の .Trash-<uid> を含む）
+    let is_uid_trash = filename
+        .strip_prefix(".Trash-")
+        .is_some_and(|uid| !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()));
+    if filename == ".Trash" || filename == "Trash" || is_uid_trash {
         return Some("ゴミ箱（空にできる）".to_string());
     }
 
@@ -130,10 +137,9 @@ fn get_unnecessary_reason(path: &Path) -> Option<String> {
 
 /// システムの重要ディレクトリ（スキャン対象外）
 fn is_system_essential(path: &Path) -> bool {
-    let path_str = path.to_string_lossy();
     // 絶対的に重要なシステムディレクトリのみ除外
     // /usr 以下はスキャン対象とするが、重要なサブディレクトリは除外
-    let essential = [
+    const ESSENTIAL: &[&str] = &[
         "/bin",
         "/sbin",
         "/lib",
@@ -151,20 +157,13 @@ fn is_system_essential(path: &Path) -> bool {
         "/usr/include",
         "/usr/share",
     ];
-    essential.iter().any(|e| {
-        path_str.starts_with(e)
-            && (path_str.len() == e.len() || path_str[e.len()..].starts_with('/'))
-    })
+    ESSENTIAL.iter().any(|e| path.starts_with(e))
 }
 
 /// 仮想ファイルシステムまたは特別ディレクトリか判定する
 fn is_special_path(path: &Path) -> bool {
-    let path_str = path.to_string_lossy();
-    let special = ["/proc", "/sys", "/dev", "/run", "/snap", "/boot"];
-    special.iter().any(|s| {
-        path_str.starts_with(s)
-            && (path_str.len() == s.len() || path_str[s.len()..].starts_with('/'))
-    })
+    const SPECIAL: &[&str] = &["/proc", "/sys", "/dev", "/run", "/snap", "/boot"];
+    SPECIAL.iter().any(|s| path.starts_with(s))
 }
 
 /// WalkDir を使って全ファイルを走査し、各ディレクトリのサイズを集計する
@@ -176,8 +175,10 @@ fn scan(root: &Path, dir_sizes: &mut HashMap<PathBuf, u64>) -> Result<u64, Strin
     let mut skipped = 0usize;
     let mut scanned_bytes: u64 = 0;
 
+    // マウント境界を越えない（FUSE/NFS/SSHFS やバインドマウント配下でのハング・二重計上を防ぐ）
     let walker = WalkDir::new(root)
         .follow_links(false)
+        .same_file_system(true)
         .into_iter()
         .filter_entry(|entry| {
             let path = entry.path();
@@ -223,13 +224,18 @@ fn scan(root: &Path, dir_sizes: &mut HashMap<PathBuf, u64>) -> Result<u64, Strin
     Ok(scanned_bytes)
 }
 
-/// スキャンのメインエントリポイント
+/// 端末表示を偽装し得る制御文字および Unicode Bidi 制御文字をエスケープする
 fn escape_path(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         let code = c as u32;
         if code < 0x20 || code == 0x7f || (0x80..=0x9f).contains(&code) {
             out.push_str(&format!("\\x{:02x}", code));
+        } else if matches!(
+            code,
+            0x061c | 0x200e | 0x200f | 0x202a..=0x202e | 0x2066..=0x2069
+        ) {
+            out.push_str(&format!("\\u{{{:04x}}}", code));
         } else {
             out.push(c);
         }
@@ -271,7 +277,7 @@ fn main() {
         eprintln!("error: refusing to run as root (or undetermined euid) without SCS_ALLOW_ROOT=1 (scan scope would widen to all users)");
         std::process::exit(1);
     }
-    let start = SystemTime::now();
+    let start = Instant::now();
 
     // スキャン対象のルートディレクトリ
     let roots: Vec<PathBuf> = vec![
@@ -342,7 +348,7 @@ fn main() {
         }
     }
 
-    let elapsed = start.elapsed().unwrap_or(Duration::from_secs(0));
+    let elapsed = start.elapsed();
 
     // フェーズ 3: 結果を出力
     let result = ScanResult {
@@ -459,6 +465,8 @@ mod tests {
             "/home/user/.Trash",
             "/home/user/Trash",
             "/home/user/.Trash-1000",
+            "/home/user/.Trash-1001",
+            "/home/user/.Trash-0",
         ];
         for case in cases {
             let path = PathBuf::from(case);
@@ -466,6 +474,8 @@ mod tests {
             assert!(reason.is_some(), "Failed for {}", case);
             assert_eq!(reason.unwrap(), "ゴミ箱（空にできる）");
         }
+        assert!(get_unnecessary_reason(Path::new("/home/user/.Trash-")).is_none());
+        assert!(get_unnecessary_reason(Path::new("/home/user/.Trash-abc")).is_none());
     }
 
     #[test]
@@ -594,6 +604,37 @@ mod tests {
     }
 
     #[test]
+    fn test_sort_dir_infos_breaks_ties_deterministically_by_path() {
+        let mut dirs = vec![
+            DirInfo {
+                path: PathBuf::from("/home/z"),
+                size_bytes: 100,
+                reason: String::new(),
+            },
+            DirInfo {
+                path: PathBuf::from("/home/a"),
+                size_bytes: 100,
+                reason: String::new(),
+            },
+            DirInfo {
+                path: PathBuf::from("/home/m"),
+                size_bytes: 200,
+                reason: String::new(),
+            },
+        ];
+        sort_dir_infos(&mut dirs);
+        let paths: Vec<_> = dirs.iter().map(|d| d.path.as_path()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                Path::new("/home/m"),
+                Path::new("/home/a"),
+                Path::new("/home/z")
+            ]
+        );
+    }
+
+    #[test]
     fn test_scan_result_print_report_empty() {
         let result = ScanResult {
             large_dirs: Vec::new(),
@@ -640,7 +681,7 @@ mod tests {
     #[test]
     fn test_is_euid_zero_or_unknown_fails_closed() {
         assert!(is_euid_zero_or_unknown(None));
-        assert!(is_euid_zero_or_unknown(Some("Name:	test\n")));
+        assert!(is_euid_zero_or_unknown(Some("Name:\ttest\n")));
         assert!(is_euid_zero_or_unknown(Some("Uid:\t1000\t0\t1000\t1000\n")));
         assert!(is_euid_zero_or_unknown(Some(
             "Uid:\t1000\tinvalid\t1000\t1000\n"
@@ -655,6 +696,22 @@ mod tests {
         assert_eq!(escape_path("/tmp/a\x1b[31mb"), "/tmp/a\\x1b[31mb");
         assert_eq!(escape_path("/tmp/a\u{009b}31mb"), "/tmp/a\\x9b31mb");
         assert_eq!(escape_path("/tmp/a\x7fb"), "/tmp/a\\x7fb");
+    }
+
+    #[test]
+    fn test_escape_path_escapes_unicode_bidi_controls() {
+        assert_eq!(
+            escape_path("/tmp/a\u{202e}txt.exe"),
+            "/tmp/a\\u{202e}txt.exe"
+        );
+        assert_eq!(
+            escape_path("/tmp/\u{2066}dir\u{2069}"),
+            "/tmp/\\u{2066}dir\\u{2069}"
+        );
+        assert_eq!(
+            escape_path("/tmp/\u{200e}\u{200f}\u{061c}"),
+            "/tmp/\\u{200e}\\u{200f}\\u{061c}"
+        );
     }
 
     #[test]
