@@ -3,7 +3,13 @@
 //! システム全体のストレージをスキャンし、巨大で不要なディレクトリを
 //! 理由付きで一覧化する。
 
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
+#[cfg(unix)]
+use std::collections::HashSet;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
@@ -174,11 +180,15 @@ fn scan(root: &Path, dir_sizes: &mut HashMap<PathBuf, u64>) -> Result<u64, Strin
 
     let mut skipped = 0usize;
     let mut scanned_bytes: u64 = 0;
+    #[cfg(unix)]
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
 
     // マウント境界を越えない（FUSE/NFS/SSHFS やバインドマウント配下でのハング・二重計上を防ぐ）
+    // 名前順ソートによりハードリンク重複排除時の帰属先を決定的にする
     let walker = WalkDir::new(root)
         .follow_links(false)
         .same_file_system(true)
+        .sort_by_file_name()
         .into_iter()
         .filter_entry(|entry| {
             let path = entry.path();
@@ -188,7 +198,7 @@ fn scan(root: &Path, dir_sizes: &mut HashMap<PathBuf, u64>) -> Result<u64, Strin
         let entry = match entry {
             Ok(e) => e,
             Err(err) => {
-                eprintln!("警告: スキップしました: {}", err);
+                eprintln!("警告: スキップしました: {}", escape_path(&err.to_string()));
                 skipped += 1;
                 continue;
             }
@@ -199,6 +209,10 @@ fn scan(root: &Path, dir_sizes: &mut HashMap<PathBuf, u64>) -> Result<u64, Strin
 
         if entry.file_type().is_file() {
             if let Ok(md) = entry.metadata() {
+                #[cfg(unix)]
+                if md.nlink() > 1 && !seen_inodes.insert((md.dev(), md.ino())) {
+                    continue;
+                }
                 let file_size = md.len();
                 scanned_bytes = scanned_bytes.saturating_add(file_size);
                 // このファイルのサイズを、全親ディレクトリに加算する
@@ -729,6 +743,34 @@ mod tests {
             std::os::unix::fs::symlink(&real, &link).expect("create dir symlink");
             assert!(!is_real_dir(&link));
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_scan_deduplicates_hardlinks_deterministically() {
+        let base =
+            std::env::temp_dir().join(format!("storage-scanner-hardlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir_a = base.join("a_dir");
+        let dir_z = base.join("z_dir");
+        fs::create_dir_all(&dir_a).expect("create dir_a");
+        fs::create_dir_all(&dir_z).expect("create dir_z");
+
+        let file_z = dir_z.join("shared.bin");
+        fs::write(&file_z, vec![0u8; 8192]).expect("write file_z");
+        let file_a = dir_a.join("shared.bin");
+        fs::hard_link(&file_z, &file_a).expect("create hard link");
+
+        let mut dir_sizes: HashMap<PathBuf, u64> = HashMap::new();
+        let scanned = scan(&base, &mut dir_sizes).expect("scan should succeed");
+
+        assert_eq!(scanned, 8192);
+        assert_eq!(dir_sizes.get(&base).copied(), Some(8192));
+        // Deterministic sort_by_file_name visits a_dir before z_dir.
+        assert_eq!(dir_sizes.get(&dir_a).copied(), Some(8192));
+        assert_eq!(dir_sizes.get(&dir_z).copied(), None);
 
         let _ = fs::remove_dir_all(&base);
     }
