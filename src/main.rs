@@ -123,8 +123,25 @@ fn get_unnecessary_reason(path: &Path) -> Option<String> {
     }
 
     // ビルドディレクトリ
-    if filename == "build" {
+    if filename == "build" || filename == "dist" || filename == "out" {
         return Some("ビルド成果物ディレクトリ（再ビルド可能）".to_string());
+    }
+
+    // フロントエンドフレームワークのビルド/キャッシュディレクトリ
+    if filename == ".next"
+        || filename == ".nuxt"
+        || filename == ".svelte-kit"
+        || filename == ".astro"
+        || filename == ".turbo"
+        || filename == ".parcel-cache"
+        || filename == ".vite"
+    {
+        return Some("フロントエンドフレームワークのビルド/キャッシュ（再生成可能）".to_string());
+    }
+
+    // Python PDM のパッケージキャッシュ
+    if filename == "__pypackages__" {
+        return Some("PDM 依存関係ディレクトリ（再インストール可能）".to_string());
     }
 
     // ジャンク/ゴミ（FreeDesktop の .Trash-<uid> を含む）
@@ -446,6 +463,48 @@ mod tests {
         let reason = get_unnecessary_reason(&path);
         assert!(reason.is_some());
         assert_eq!(reason.unwrap(), "ビルド成果物ディレクトリ（再ビルド可能）");
+    }
+
+    #[test]
+    fn test_get_unnecessary_reason_modern_build_dirs() {
+        for name in [
+            ".next",
+            ".nuxt",
+            ".svelte-kit",
+            ".astro",
+            ".turbo",
+            ".parcel-cache",
+            ".vite",
+        ] {
+            let path = Path::new("/home/user/project").join(name);
+            let reason = get_unnecessary_reason(&path);
+            assert!(reason.is_some(), "{name}");
+            assert_eq!(
+                reason.unwrap(),
+                "フロントエンドフレームワークのビルド/キャッシュ（再生成可能）"
+            );
+        }
+    }
+
+    #[test]
+    fn test_get_unnecessary_reason_dist_and_out() {
+        for name in ["dist", "out"] {
+            let path = Path::new("/home/user/project").join(name);
+            let reason = get_unnecessary_reason(&path);
+            assert!(reason.is_some(), "{name}");
+            assert_eq!(reason.unwrap(), "ビルド成果物ディレクトリ（再ビルド可能）");
+        }
+    }
+
+    #[test]
+    fn test_get_unnecessary_reason_pypackages() {
+        let path = PathBuf::from("/home/user/project/__pypackages__");
+        let reason = get_unnecessary_reason(&path);
+        assert!(reason.is_some());
+        assert_eq!(
+            reason.unwrap(),
+            "PDM 依存関係ディレクトリ（再インストール可能）"
+        );
     }
 
     #[test]
