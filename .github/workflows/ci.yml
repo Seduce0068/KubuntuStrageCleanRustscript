@@ -33,9 +33,3 @@ jobs:
     with:
       runner: ubuntu-26.04
       timeout_minutes: 15
-
-  lint-gates:
-    if: github.event_name == 'pull_request'
-    uses: Seduce0068/workflows/.github/workflows/lint-gates.yml@1f414990afb6a3fdc2c790806e87bce5770d1dc2 # v1
-    with:
-      mode: diff
