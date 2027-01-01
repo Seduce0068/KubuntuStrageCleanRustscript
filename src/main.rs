@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+mod platform;
+
 use std::collections::HashMap;
 #[cfg(unix)]
 use std::collections::HashSet;
@@ -160,33 +162,12 @@ fn get_unnecessary_reason(path: &Path) -> Option<String> {
 
 /// システムの重要ディレクトリ（スキャン対象外）
 fn is_system_essential(path: &Path) -> bool {
-    // 絶対的に重要なシステムディレクトリのみ除外
-    // /usr 以下はスキャン対象とするが、重要なサブディレクトリは除外
-    const ESSENTIAL: &[&str] = &[
-        "/bin",
-        "/sbin",
-        "/lib",
-        "/lib64",
-        "/etc",
-        "/dev",
-        "/proc",
-        "/sys",
-        "/run",
-        "/boot",
-        "/usr/lib",
-        "/usr/lib64",
-        "/usr/bin",
-        "/usr/sbin",
-        "/usr/include",
-        "/usr/share",
-    ];
-    ESSENTIAL.iter().any(|e| path.starts_with(e))
+    platform::is_system_essential(path)
 }
 
 /// 仮想ファイルシステムまたは特別ディレクトリか判定する
 fn is_special_path(path: &Path) -> bool {
-    const SPECIAL: &[&str] = &["/proc", "/sys", "/dev", "/run", "/snap", "/boot"];
-    SPECIAL.iter().any(|s| path.starts_with(s))
+    platform::is_special_path(path)
 }
 
 /// WalkDir を使って全ファイルを走査し、各ディレクトリのサイズを集計する
@@ -274,23 +255,14 @@ fn escape_path(s: &str) -> String {
     out
 }
 
+#[cfg(test)]
 fn scs_root_allowed(raw: Option<&std::ffi::OsStr>) -> bool {
-    raw == Some(std::ffi::OsStr::new("1"))
+    platform::unix::scs_root_allowed(raw)
 }
 
-/// Fail-closed effective-UID check: returns true (treat as privileged) if
-/// `/proc/self/status` cannot be read or does not contain a valid `Uid:` euid.
+#[cfg(test)]
 fn is_euid_zero_or_unknown(proc_status: Option<&str>) -> bool {
-    let Some(status) = proc_status else {
-        return true;
-    };
-    status
-        .lines()
-        .find(|l| l.starts_with("Uid:"))
-        .and_then(|l| l.split_whitespace().nth(2))
-        .and_then(|v| v.parse::<u32>().ok())
-        .map(|euid| euid == 0)
-        .unwrap_or(true)
+    platform::unix::is_euid_zero_or_unknown(proc_status)
 }
 
 /// Returns true only for real directories (never symlinks to directories).
@@ -301,25 +273,11 @@ fn is_real_dir(path: &Path) -> bool {
 }
 
 fn main() {
-    // Root runs widen the scan to every user's home; refuse unless opted in.
-    let proc_status = std::fs::read_to_string("/proc/self/status").ok();
-    let euid_zero = is_euid_zero_or_unknown(proc_status.as_deref());
-    if euid_zero && !scs_root_allowed(std::env::var_os("SCS_ALLOW_ROOT").as_deref()) {
-        eprintln!("error: refusing to run as root (or undetermined euid) without SCS_ALLOW_ROOT=1 (scan scope would widen to all users)");
-        std::process::exit(1);
-    }
+    platform::check_startup_privileges();
     let start = Instant::now();
 
-    // スキャン対象のルートディレクトリ
-    let roots: Vec<PathBuf> = vec![
-        PathBuf::from("/home"),
-        PathBuf::from("/root"),
-        PathBuf::from("/tmp"),
-        PathBuf::from("/var"),
-        PathBuf::from("/opt"),
-        PathBuf::from("/usr"),
-        PathBuf::from("/srv"),
-    ];
+    // スキャン対象のルートディレクトリ（OS モード別）
+    let roots: Vec<PathBuf> = platform::default_roots();
 
     // 全ディレクトリのサイズを蓄積するハッシュマップ
     let mut dir_sizes: HashMap<PathBuf, u64> = HashMap::new();
@@ -573,6 +531,7 @@ mod tests {
         assert!(reason.is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_is_system_essential_true() {
         let essential_paths = vec![
@@ -602,6 +561,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_is_system_essential_false() {
         let non_essential_paths = vec![
@@ -629,6 +589,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_is_special_path_true() {
         let special_paths = vec![
@@ -649,6 +610,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_is_special_path_false() {
         let non_special_paths = vec![
@@ -832,5 +794,103 @@ mod tests {
         assert_eq!(dir_sizes.get(&dir_z).copied(), None);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_windows_is_system_essential_cases() {
+        for path in [
+            r"C:\Windows",
+            r"c:\windows\System32",
+            r"\\?\C:\Windows\WinSxS",
+            r"C:\Program Files",
+            r"C:\Program Files (x86)\Common Files",
+            r"D:\Recovery\WindowsRE",
+            r"C:\System Volume Information",
+            r"C:/Boot/BCD",
+        ] {
+            assert!(
+                platform::windows::is_system_essential(Path::new(path)),
+                "Expected Windows essential: {path}"
+            );
+        }
+        for path in [
+            r"C:\Users\alice",
+            r"C:\Users\alice\project\target",
+            r"C:\WindowsOld",
+            r"C:\Temp",
+            r"D:\Work\repos",
+            "/home/user",
+        ] {
+            assert!(
+                !platform::windows::is_system_essential(Path::new(path)),
+                "Expected non-essential: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_windows_is_special_path_cases() {
+        for path in [
+            r"C:\$Recycle.Bin",
+            r"D:\$RECYCLE.BIN\S-1-5-21",
+            r"C:\System Volume Information",
+            r"C:\Windows\WinSxS\amd64",
+            r"C:\Windows\servicing",
+            r"C:\Config.Msi",
+            r"C:\MSOCache",
+        ] {
+            assert!(
+                platform::windows::is_special_path(Path::new(path)),
+                "Expected Windows special: {path}"
+            );
+        }
+        for path in [
+            r"C:\Users\alice",
+            r"C:\Users\alice\.cache",
+            r"C:\Windows",
+            r"C:\Temp",
+        ] {
+            assert!(
+                !platform::windows::is_special_path(Path::new(path)),
+                "Expected non-special: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_windows_default_roots_deduplicates_nested_temp() {
+        use std::ffi::OsStr;
+        let roots = platform::windows::default_roots_from_env(
+            Some(OsStr::new(r"C:\Users\alice")),
+            Some(OsStr::new(r"C:\Users\alice\AppData\Local\Temp")),
+            Some(OsStr::new(r"c:\users\ALICE\appdata\local\temp")),
+            Some(OsStr::new("C:")),
+            false,
+        );
+        assert_eq!(
+            roots,
+            vec![PathBuf::from(r"C:\Users\alice"), PathBuf::from(r"C:\Temp")]
+        );
+    }
+
+    #[test]
+    fn test_windows_default_roots_allow_all_users() {
+        use std::ffi::OsStr;
+        let roots = platform::windows::default_roots_from_env(
+            Some(OsStr::new(r"C:\Users\alice")),
+            Some(OsStr::new(r"D:\CustomTemp")),
+            None,
+            Some(OsStr::new("C:")),
+            true,
+        );
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from(r"C:\Users"),
+                PathBuf::from(r"C:\ProgramData"),
+                PathBuf::from(r"D:\CustomTemp"),
+                PathBuf::from(r"C:\Temp"),
+            ]
+        );
     }
 }
